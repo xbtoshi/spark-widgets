@@ -271,7 +271,7 @@ private func memBarColor(_ pct: Double) -> Color {
 
 // MARK: - SwiftUI Widget Card
 
-struct VisualEffectBlur: NSViewRepresentable {
+struct LegacyVisualEffectBlur: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
         v.material = .hudWindow
@@ -350,8 +350,12 @@ struct SparkCardView: View {
 
     var body: some View {
         ZStack {
-            VisualEffectBlur()
-                .overlay(Color.black.opacity(0.42))
+            if #available(macOS 26.0, *) {
+                Color.clear
+            } else {
+                LegacyVisualEffectBlur()
+                    .overlay(Color.black.opacity(0.38))
+            }
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -477,18 +481,25 @@ struct SparkCardView: View {
                     Spacer()
                 }
             }
-            .padding(14)
+            .padding(15)
         }
         .frame(width: 316, height: 214)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(
-                    isActive ? monitor.config.accent.opacity(0.55) : Color.white.opacity(0.16),
-                    lineWidth: isActive ? 1.2 : 0.9
-                )
+            Group {
+                if #available(macOS 26.0, *) {
+                    // Subtle accent rim only when actively generating; native Liquid Glass provides the specular rim at rest
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(isActive ? monitor.config.accent.opacity(0.55) : Color.clear, lineWidth: 1.2)
+                } else {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(
+                            isActive ? monitor.config.accent.opacity(0.55) : Color.white.opacity(0.18),
+                            lineWidth: isActive ? 1.2 : 0.9
+                        )
+                }
+            }
         )
-        .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 6)
     }
 }
 
@@ -561,6 +572,7 @@ final class DraggableHostingView<Content: View>: NSHostingView<Content> {
 
 final class DesktopWidgetWindow: NSWindow {
     private let posKey: String
+    private var glassBackingView: NSView?
 
     init(id: String, rootView: AnyView, defaultOrigin: NSPoint) {
         self.posKey = "SparkWidgetPos_\(id)"
@@ -573,7 +585,7 @@ final class DesktopWidgetWindow: NSWindow {
         )
         self.isOpaque = false
         self.backgroundColor = .clear
-        self.hasShadow = false
+        self.hasShadow = true
         self.isMovableByWindowBackground = true
         self.ignoresMouseEvents = false
         self.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
@@ -582,7 +594,18 @@ final class DesktopWidgetWindow: NSWindow {
         let hosting = DraggableHostingView(rootView: rootView)
         hosting.frame = NSRect(origin: .zero, size: rect.size)
         hosting.autoresizingMask = [.width, .height]
-        self.contentView = hosting
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: rect.size))
+            glass.cornerRadius = 22
+            glass.autoresizingMask = [.width, .height]
+            glass.contentView = hosting
+            self.glassBackingView = glass
+            self.contentView = glass
+            self.applyGlassStyle(clearGlass: UserDefaults.standard.bool(forKey: "SparkWidgetsClearGlass"))
+        } else {
+            self.contentView = hosting
+        }
 
         if let saved = UserDefaults.standard.string(forKey: posKey) {
             self.setFrameOrigin(NSPointFromString(saved))
@@ -595,6 +618,15 @@ final class DesktopWidgetWindow: NSWindow {
         ) { [weak self] _ in
             guard let self else { return }
             UserDefaults.standard.set(NSStringFromPoint(self.frame.origin), forKey: self.posKey)
+        }
+    }
+
+    func applyGlassStyle(clearGlass: Bool) {
+        if #available(macOS 26.0, *), let glass = self.glassBackingView as? NSGlassEffectView {
+            glass.style = clearGlass ? .clear : .regular
+            glass.tintColor = clearGlass
+                ? NSColor(white: 0.05, alpha: 0.14)
+                : NSColor(white: 0.06, alpha: 0.24)
         }
     }
 
@@ -632,6 +664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var monitors: [SparkMonitor] = []
     private var statusItem: NSStatusItem?
     private var pinMenuItem: NSMenuItem?
+    private var clearGlassMenuItem: NSMenuItem?
     private var webUIURL: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -693,6 +726,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(pin)
         self.pinMenuItem = pin
 
+        if #available(macOS 26.0, *) {
+            let clearItem = NSMenuItem(title: "Clear Liquid Glass", action: #selector(toggleClearGlass), keyEquivalent: "g")
+            clearItem.target = self
+            clearItem.state = UserDefaults.standard.bool(forKey: "SparkWidgetsClearGlass") ? .on : .off
+            menu.addItem(clearItem)
+            self.clearGlassMenuItem = clearItem
+        }
+
         let reset = NSMenuItem(title: "Reset Widget Positions", action: #selector(resetPositions), keyEquivalent: "r")
         reset.target = self
         menu.addItem(reset)
@@ -727,6 +768,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for win in windows {
             win.applyPinMode(pinnedAbove: next)
             win.orderFrontRegardless()
+        }
+    }
+
+    @objc private func toggleClearGlass() {
+        let next = !UserDefaults.standard.bool(forKey: "SparkWidgetsClearGlass")
+        UserDefaults.standard.set(next, forKey: "SparkWidgetsClearGlass")
+        clearGlassMenuItem?.state = next ? .on : .off
+        for win in windows {
+            win.applyGlassStyle(clearGlass: next)
         }
     }
 

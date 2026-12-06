@@ -3,7 +3,7 @@
 Lightweight, native macOS frosted-glass desktop widgets for monitoring **NVIDIA DGX Spark** (or any Linux GPU + vLLM / llama.cpp) inference clusters in real time — **~0.1% CPU**, zero third-party dependencies, and zero SSH polling overhead.
 
 <p align="center">
-  <img src="assets/spark-widget-preview.jpg" alt="DGX Spark macOS Desktop Widget" width="420" />
+  <img src="assets/spark-widget-preview.png" alt="DGX Spark macOS Liquid Glass Desktop Widgets" width="700" />
 </p>
 
 ## What Each Card Shows
