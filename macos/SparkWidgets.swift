@@ -1,0 +1,767 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+
+// MARK: - User Configuration (~/.config/spark-widgets/config.json)
+
+struct AppConfigFile: Codable {
+    var refresh_seconds: Double?
+    var web_ui_url: String?
+    var nodes: [NodeEntry]
+
+    struct NodeEntry: Codable {
+        var id: String
+        var title: String
+        var subtitle: String
+        var url: String
+        var accent: String?
+    }
+}
+
+struct SparkNodeConfig {
+    let id: String
+    let title: String
+    let subtitle: String
+    let url: URL
+    let accent: Color
+}
+
+enum ConfigStore {
+    static var configDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/spark-widgets", isDirectory: true)
+    }
+
+    static var configURL: URL {
+        configDir.appendingPathComponent("config.json")
+    }
+
+    static let defaultConfig = AppConfigFile(
+        refresh_seconds: 2.5,
+        web_ui_url: "http://spark-1.local:8080/",
+        nodes: [
+            .init(
+                id: "spark1",
+                title: "SPARK-1",
+                subtitle: "spark-1.local",
+                url: "http://spark-1.local:8087/stats",
+                accent: "#3DD6FA"
+            ),
+            .init(
+                id: "spark2",
+                title: "SPARK-2",
+                subtitle: "spark-2.local",
+                url: "http://spark-2.local:8087/stats",
+                accent: "#AD7AFF"
+            ),
+        ]
+    )
+
+    static func load() -> (refreshSeconds: Double, webUIURL: URL?, nodes: [SparkNodeConfig]) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: configURL.path) {
+            try? fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(defaultConfig) {
+                try? data.write(to: configURL)
+            }
+        }
+
+        let parsed: AppConfigFile
+        if let data = try? Data(contentsOf: configURL),
+           let decoded = try? JSONDecoder().decode(AppConfigFile.self, from: data),
+           !decoded.nodes.isEmpty {
+            parsed = decoded
+        } else {
+            parsed = defaultConfig
+        }
+
+        let palette: [Color] = [
+            Color(red: 0.24, green: 0.84, blue: 0.98),
+            Color(red: 0.68, green: 0.48, blue: 1.0),
+            Color(red: 0.30, green: 0.90, blue: 0.56),
+            Color(red: 1.0, green: 0.68, blue: 0.28),
+        ]
+
+        let nodes: [SparkNodeConfig] = parsed.nodes.enumerated().compactMap { idx, entry in
+            guard let u = URL(string: entry.url) else { return nil }
+            let color = entry.accent.flatMap(colorFromHex) ?? palette[idx % palette.count]
+            return SparkNodeConfig(
+                id: entry.id,
+                title: entry.title,
+                subtitle: entry.subtitle,
+                url: u,
+                accent: color
+            )
+        }
+        let refresh = max(1.0, min(60.0, parsed.refresh_seconds ?? 2.5))
+        let webURL = parsed.web_ui_url.flatMap { URL(string: $0) }
+        return (refresh, webURL, nodes)
+    }
+}
+
+private func colorFromHex(_ hex: String) -> Color? {
+    var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.hasPrefix("#") { s.removeFirst() }
+    guard s.count == 6, let val = UInt64(s, radix: 16) else { return nil }
+    let r = Double((val >> 16) & 0xFF) / 255.0
+    let g = Double((val >> 8) & 0xFF) / 255.0
+    let b = Double(val & 0xFF) / 255.0
+    return Color(red: r, green: g, blue: b)
+}
+
+// MARK: - Telemetry Models
+
+struct SparkStats: Decodable {
+    let hostname: String
+    let ts: Int
+    let gpu: GPUStats
+    let memory: MemoryStats
+    let system: SystemStats
+    let inference: InferenceStats
+
+    struct GPUStats: Decodable {
+        let temp_c: Int?
+        let power_w: Double?
+        let gpu_util_pct: Int?
+        let gpu_name: String?
+    }
+
+    struct MemoryStats: Decodable {
+        let mem_total_gb: Double
+        let mem_used_gb: Double
+        let mem_avail_gb: Double
+        let mem_pct: Double
+        let swap_used_gb: Double
+        let swap_total_gb: Double
+    }
+
+    struct SystemStats: Decodable {
+        let uptime_s: Int
+        let load_1m: Double
+    }
+
+    struct InferenceStats: Decodable {
+        let serving: Bool
+        let engine: String
+        let port: Int?
+        let model: String
+        let max_ctx: Int?
+        let gen_tps: Double
+        let prompt_tps: Double
+        let running_reqs: Int
+        let waiting_reqs: Int
+        let kv_cache_pct: Double
+        let prefix_hit_pct: Double?
+        let spec_accept_len: Double?
+        let total_gen_tokens: Int
+        let total_prompt_tokens: Int
+    }
+}
+
+// MARK: - Poller ViewModel
+
+@MainActor
+final class SparkMonitor: ObservableObject {
+    let config: SparkNodeConfig
+    let refreshSeconds: Double
+    @Published var stats: SparkStats?
+    @Published var online: Bool = false
+    @Published var tpsHistory: [Double] = Array(repeating: 0, count: 28)
+
+    private var timer: Timer?
+    private let session: URLSession
+
+    init(config: SparkNodeConfig, refreshSeconds: Double) {
+        self.config = config
+        self.refreshSeconds = refreshSeconds
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.0
+        cfg.timeoutIntervalForResource = 2.5
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func start() {
+        fetch()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: refreshSeconds, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.fetch()
+            }
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func fetch() {
+        let req = URLRequest(url: config.url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 2.0)
+        session.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self else { return }
+            if let data, err == nil,
+               let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(SparkStats.self, from: data) {
+                Task { @MainActor in
+                    self.stats = decoded
+                    self.online = true
+                    self.tpsHistory.append(decoded.inference.gen_tps)
+                    if self.tpsHistory.count > 28 {
+                        self.tpsHistory.removeFirst(self.tpsHistory.count - 28)
+                    }
+                }
+            } else {
+                Task { @MainActor in
+                    self.online = false
+                    self.tpsHistory.append(0)
+                    if self.tpsHistory.count > 28 {
+                        self.tpsHistory.removeFirst(self.tpsHistory.count - 28)
+                    }
+                }
+            }
+        }.resume()
+    }
+}
+
+// MARK: - Formatting Helpers
+
+private func shortModelName(_ raw: String) -> String {
+    let m = raw.lowercased()
+    if m.contains("looped") { return "Qwen4 Looped v3" }
+    if m.contains("cyber-frost") { return "Cyber-Frost NVFP4" }
+    if m.contains("dealignai") { return "Qwen4 Uncensored" }
+    if m.contains("deepseek") { return "DS 4.1 Flash" }
+    if m.contains("qwen4") { return "Qwen 4 35B" }
+    if m.contains("inkling") { return "Inkling 2 Mini" }
+    if raw.count > 20 { return String(raw.prefix(19)) + "…" }
+    return raw
+}
+
+private func formatCompactTokens(_ n: Int) -> String {
+    if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
+    if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000.0) }
+    return "\(n)"
+}
+
+private func formatUptime(_ sec: Int) -> String {
+    let d = sec / 86400
+    let h = (sec % 86400) / 3600
+    let m = (sec % 3600) / 60
+    if d > 0 { return "\(d)d \(h)h" }
+    if h > 0 { return "\(h)h \(m)m" }
+    return "\(m)m"
+}
+
+private func tempColor(_ c: Int?) -> Color {
+    guard let c else { return .secondary }
+    if c >= 80 { return Color(red: 1.0, green: 0.32, blue: 0.32) }
+    if c >= 68 { return Color(red: 1.0, green: 0.72, blue: 0.24) }
+    return Color(red: 0.30, green: 0.90, blue: 0.56)
+}
+
+private func memBarColor(_ pct: Double) -> Color {
+    if pct >= 90 { return Color(red: 1.0, green: 0.35, blue: 0.35) }
+    if pct >= 80 { return Color(red: 1.0, green: 0.74, blue: 0.26) }
+    return Color(red: 0.36, green: 0.76, blue: 1.0)
+}
+
+// MARK: - SwiftUI Widget Card
+
+struct VisualEffectBlur: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .hudWindow
+        v.blendingMode = .behindWindow
+        v.state = .active
+        v.wantsLayer = true
+        return v
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+struct SparklineView: View {
+    let values: [Double]
+    let accent: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let maxVal = max(values.max() ?? 1.0, 10.0)
+            let w = geo.size.width
+            let h = geo.size.height
+            let step = values.count > 1 ? w / CGFloat(values.count - 1) : w
+
+            ZStack {
+                Path { path in
+                    guard !values.isEmpty else { return }
+                    for (idx, val) in values.enumerated() {
+                        let x = CGFloat(idx) * step
+                        let y = h - (CGFloat(min(val / maxVal, 1.0)) * (h - 4) + 2)
+                        if idx == 0 {
+                            path.move(to: CGPoint(x: x, y: h))
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        } else {
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        }
+                    }
+                    path.addLine(to: CGPoint(x: w, y: h))
+                    path.closeSubpath()
+                }
+                .fill(
+                    LinearGradient(
+                        colors: [accent.opacity(0.32), accent.opacity(0.02)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+                Path { path in
+                    guard !values.isEmpty else { return }
+                    for (idx, val) in values.enumerated() {
+                        let x = CGFloat(idx) * step
+                        let y = h - (CGFloat(min(val / maxVal, 1.0)) * (h - 4) + 2)
+                        if idx == 0 { path.move(to: CGPoint(x: x, y: y)) }
+                        else { path.addLine(to: CGPoint(x: x, y: y)) }
+                    }
+                }
+                .stroke(accent.opacity(0.9), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+            }
+        }
+    }
+}
+
+struct SparkCardView: View {
+    @ObservedObject var monitor: SparkMonitor
+
+    private var isActive: Bool {
+        guard monitor.online, let inf = monitor.stats?.inference else { return false }
+        return inf.running_reqs > 0 || inf.gen_tps > 0.5
+    }
+
+    private var statusColor: Color {
+        if !monitor.online { return Color(red: 1.0, green: 0.32, blue: 0.32) }
+        if isActive { return monitor.config.accent }
+        if monitor.stats?.inference.serving == true { return Color(red: 0.28, green: 0.90, blue: 0.54) }
+        return Color(red: 1.0, green: 0.76, blue: 0.26)
+    }
+
+    var body: some View {
+        ZStack {
+            VisualEffectBlur()
+                .overlay(Color.black.opacity(0.42))
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 8, height: 8)
+                        .shadow(color: statusColor.opacity(0.85), radius: isActive ? 5 : 2)
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(monitor.config.title)
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                        Text(monitor.config.subtitle)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.52))
+                    }
+
+                    Spacer()
+
+                    Text(monitor.online ? shortModelName(monitor.stats?.inference.model ?? "Idle") : "OFFLINE")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundColor(monitor.online ? .white.opacity(0.92) : Color(red: 1.0, green: 0.45, blue: 0.45))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .fill(monitor.online ? monitor.config.accent.opacity(0.22) : Color.red.opacity(0.22))
+                                .overlay(
+                                    Capsule().stroke(
+                                        monitor.online ? monitor.config.accent.opacity(0.45) : Color.red.opacity(0.45),
+                                        lineWidth: 0.8
+                                    )
+                                )
+                        )
+                }
+
+                if monitor.online, let s = monitor.stats {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                Text(String(format: "%.1f", s.inference.gen_tps))
+                                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundColor(s.inference.gen_tps > 0.5 ? monitor.config.accent : .white.opacity(0.88))
+                                Text("tok/s")
+                                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.55))
+                            }
+                            SparklineView(values: monitor.tpsHistory, accent: monitor.config.accent)
+                                .frame(height: 22)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        VStack(alignment: .trailing, spacing: 4) {
+                            HStack(spacing: 10) {
+                                MetricPill(
+                                    label: "TEMP",
+                                    value: s.gpu.temp_c.map { "\($0)°C" } ?? "—",
+                                    valueColor: tempColor(s.gpu.temp_c)
+                                )
+                                MetricPill(
+                                    label: "PWR",
+                                    value: s.gpu.power_w.map { String(format: "%.0fW", $0) } ?? "—",
+                                    valueColor: .white.opacity(0.9)
+                                )
+                            }
+                            HStack(spacing: 10) {
+                                MetricPill(
+                                    label: "GPU",
+                                    value: s.gpu.gpu_util_pct.map { "\($0)%" } ?? "—",
+                                    valueColor: (s.gpu.gpu_util_pct ?? 0) > 10 ? monitor.config.accent : .white.opacity(0.85)
+                                )
+                                MetricPill(
+                                    label: "REQS",
+                                    value: s.inference.waiting_reqs > 0
+                                        ? "\(s.inference.running_reqs)+\(s.inference.waiting_reqs)"
+                                        : "\(s.inference.running_reqs)",
+                                    valueColor: s.inference.running_reqs > 0 ? monitor.config.accent : .white.opacity(0.85)
+                                )
+                            }
+                        }
+                    }
+
+                    VStack(spacing: 6) {
+                        ProgressRow(
+                            title: "RAM",
+                            detail: String(format: "%.1f / %.0f GB (%.0f%%)", s.memory.mem_used_gb, s.memory.mem_total_gb, s.memory.mem_pct),
+                            fraction: min(max(s.memory.mem_pct / 100.0, 0), 1),
+                            tint: memBarColor(s.memory.mem_pct)
+                        )
+                        ProgressRow(
+                            title: "KV",
+                            detail: String(format: "%.1f%% used · Swap %.1fG", s.inference.kv_cache_pct, s.memory.swap_used_gb),
+                            fraction: min(max(s.inference.kv_cache_pct / 100.0, 0), 1),
+                            tint: monitor.config.accent
+                        )
+                    }
+
+                    HStack(spacing: 0) {
+                        FooterTag(text: s.inference.spec_accept_len.map { String(format: "MTP %.2f×", $0) } ?? "MTP off")
+                        Spacer()
+                        FooterTag(text: s.inference.prefix_hit_pct.map { String(format: "Cache %.0f%%", $0) } ?? "Cache —")
+                        Spacer()
+                        FooterTag(text: "Gen \(formatCompactTokens(s.inference.total_gen_tokens))")
+                        Spacer()
+                        FooterTag(text: "Up \(formatUptime(s.system.uptime_s))")
+                    }
+                    .padding(.top, 1)
+                } else {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        VStack(spacing: 4) {
+                            Text("Unreachable")
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundColor(.white.opacity(0.75))
+                            Text(monitor.config.url.host ?? "")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.4))
+                        }
+                        Spacer()
+                    }
+                    Spacer()
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 316, height: 214)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(
+                    isActive ? monitor.config.accent.opacity(0.55) : Color.white.opacity(0.16),
+                    lineWidth: isActive ? 1.2 : 0.9
+                )
+        )
+        .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 6)
+    }
+}
+
+struct MetricPill: View {
+    let label: String
+    let value: String
+    let valueColor: Color
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            Text(label)
+                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                .foregroundColor(.white.opacity(0.44))
+            Text(value)
+                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                .foregroundColor(valueColor)
+        }
+        .frame(width: 48, alignment: .trailing)
+    }
+}
+
+struct ProgressRow: View {
+    let title: String
+    let detail: String
+    let fraction: Double
+    let tint: Color
+
+    var body: some View {
+        VStack(spacing: 3) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.62))
+                Spacer()
+                Text(detail)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.72))
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.11))
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: max(4, geo.size.width * CGFloat(fraction)))
+                        .animation(.easeInOut(duration: 0.35), value: fraction)
+                }
+            }
+            .frame(height: 5)
+        }
+    }
+}
+
+struct FooterTag: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+            .foregroundColor(.white.opacity(0.52))
+    }
+}
+
+// MARK: - Draggable Desktop Widget Window
+
+final class DraggableHostingView<Content: View>: NSHostingView<Content> {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class DesktopWidgetWindow: NSWindow {
+    private let posKey: String
+
+    init(id: String, rootView: AnyView, defaultOrigin: NSPoint) {
+        self.posKey = "SparkWidgetPos_\(id)"
+        let rect = NSRect(origin: defaultOrigin, size: NSSize(width: 316, height: 214))
+        super.init(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+        self.isMovableByWindowBackground = true
+        self.ignoresMouseEvents = false
+        self.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        self.applyPinMode(pinnedAbove: UserDefaults.standard.bool(forKey: "SparkWidgetsPinnedAbove"))
+
+        let hosting = DraggableHostingView(rootView: rootView)
+        hosting.frame = NSRect(origin: .zero, size: rect.size)
+        hosting.autoresizingMask = [.width, .height]
+        self.contentView = hosting
+
+        if let saved = UserDefaults.standard.string(forKey: posKey) {
+            self.setFrameOrigin(NSPointFromString(saved))
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: self,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            UserDefaults.standard.set(NSStringFromPoint(self.frame.origin), forKey: self.posKey)
+        }
+    }
+
+    func applyPinMode(pinnedAbove: Bool) {
+        if pinnedAbove {
+            self.level = .floating
+        } else {
+            let desktopLevel = Int(CGWindowLevelForKey(.desktopIconWindow)) + 1
+            self.level = NSWindow.Level(rawValue: desktopLevel)
+        }
+    }
+
+    func resetPosition(to origin: NSPoint) {
+        UserDefaults.standard.removeObject(forKey: posKey)
+        self.setFrameOrigin(origin)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            self.performDrag(with: event)
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - App Delegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var windows: [DesktopWidgetWindow] = []
+    private var monitors: [SparkMonitor] = []
+    private var statusItem: NSStatusItem?
+    private var pinMenuItem: NSMenuItem?
+    private var webUIURL: URL?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        loadAndMountWidgets()
+        setupMenuBar()
+    }
+
+    private func loadAndMountWidgets() {
+        for m in monitors { m.stop() }
+        for w in windows { w.close() }
+        monitors.removeAll()
+        windows.removeAll()
+
+        let (refresh, webURL, nodes) = ConfigStore.load()
+        self.webUIURL = webURL
+        let origins = defaultOrigins(count: nodes.count)
+
+        for (idx, cfg) in nodes.enumerated() {
+            let mon = SparkMonitor(config: cfg, refreshSeconds: refresh)
+            monitors.append(mon)
+            let view = AnyView(SparkCardView(monitor: mon))
+            let win = DesktopWidgetWindow(id: cfg.id, rootView: view, defaultOrigin: origins[idx])
+            win.orderFrontRegardless()
+            windows.append(win)
+            mon.start()
+        }
+    }
+
+    private func defaultOrigins(count: Int) -> [NSPoint] {
+        let frame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
+        let h: CGFloat = 214
+        let leftMargin: CGFloat = 24
+        let topMargin: CGFloat = 24
+        let gap: CGFloat = 14
+        let x = frame.minX + leftMargin
+        return (0..<count).map { i in
+            let y = frame.maxY - h - topMargin - CGFloat(i) * (h + gap)
+            return NSPoint(x: x, y: max(frame.minY + 20, y))
+        }
+    }
+
+    private func setupMenuBar() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = item.button {
+            let img = NSImage(systemSymbolName: "bolt.horizontal.fill", accessibilityDescription: "Spark Widgets")
+            img?.isTemplate = true
+            btn.image = img
+        }
+        let menu = NSMenu()
+        let titleItem = NSMenuItem(title: "Spark Widgets", action: nil, keyEquivalent: "")
+        titleItem.isEnabled = false
+        menu.addItem(titleItem)
+        menu.addItem(NSMenuItem.separator())
+
+        let pin = NSMenuItem(title: "Float Above Windows", action: #selector(togglePinAbove), keyEquivalent: "f")
+        pin.target = self
+        pin.state = UserDefaults.standard.bool(forKey: "SparkWidgetsPinnedAbove") ? .on : .off
+        menu.addItem(pin)
+        self.pinMenuItem = pin
+
+        let reset = NSMenuItem(title: "Reset Widget Positions", action: #selector(resetPositions), keyEquivalent: "r")
+        reset.target = self
+        menu.addItem(reset)
+
+        let editCfg = NSMenuItem(title: "Edit Config (~/.config/spark-widgets/config.json)", action: #selector(openConfig), keyEquivalent: ",")
+        editCfg.target = self
+        menu.addItem(editCfg)
+
+        let reloadCfg = NSMenuItem(title: "Reload Config", action: #selector(reloadConfig), keyEquivalent: "l")
+        reloadCfg.target = self
+        menu.addItem(reloadCfg)
+
+        if webUIURL != nil {
+            let web = NSMenuItem(title: "Open Web UI", action: #selector(openWebUI), keyEquivalent: "o")
+            web.target = self
+            menu.addItem(web)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+        let quit = NSMenuItem(title: "Quit SparkWidgets", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        item.menu = menu
+        self.statusItem = item
+    }
+
+    @objc private func togglePinAbove() {
+        let next = !UserDefaults.standard.bool(forKey: "SparkWidgetsPinnedAbove")
+        UserDefaults.standard.set(next, forKey: "SparkWidgetsPinnedAbove")
+        pinMenuItem?.state = next ? .on : .off
+        for win in windows {
+            win.applyPinMode(pinnedAbove: next)
+            win.orderFrontRegardless()
+        }
+    }
+
+    @objc private func resetPositions() {
+        let origins = defaultOrigins(count: windows.count)
+        for (idx, win) in windows.enumerated() where idx < origins.count {
+            win.resetPosition(to: origins[idx])
+            win.orderFrontRegardless()
+        }
+    }
+
+    @objc private func openConfig() {
+        NSWorkspace.shared.open(ConfigStore.configURL)
+    }
+
+    @objc private func reloadConfig() {
+        loadAndMountWidgets()
+    }
+
+    @objc private func openWebUI() {
+        if let url = webUIURL {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}
+
+// MARK: - Entry Point
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}
