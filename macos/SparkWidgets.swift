@@ -370,7 +370,7 @@ struct SparkCardView: View {
                             .foregroundColor(.white)
                         Text(monitor.config.subtitle)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.52))
+                            .foregroundColor(.white.opacity(0.74))
                     }
 
                     Spacer()
@@ -399,10 +399,11 @@ struct SparkCardView: View {
                                 Text(String(format: "%.1f", s.inference.gen_tps))
                                     .font(.system(size: 26, weight: .bold, design: .rounded))
                                     .monospacedDigit()
-                                    .foregroundColor(s.inference.gen_tps > 0.5 ? monitor.config.accent : .white.opacity(0.88))
+                                    .foregroundColor(s.inference.gen_tps > 0.5 ? monitor.config.accent : .white.opacity(0.92))
+                                    .shadow(color: .black.opacity(0.55), radius: 2, x: 0, y: 1)
                                 Text("tok/s")
-                                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                                    .foregroundColor(.white.opacity(0.55))
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.78))
                             }
                             SparklineView(values: monitor.tpsHistory, accent: monitor.config.accent)
                                 .frame(height: 22)
@@ -511,11 +512,12 @@ struct MetricPill: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 0) {
             Text(label)
-                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
-                .foregroundColor(.white.opacity(0.44))
+                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                .foregroundColor(.white.opacity(0.70))
             Text(value)
                 .font(.system(size: 13, weight: .bold, design: .monospaced))
                 .foregroundColor(valueColor)
+                .shadow(color: .black.opacity(0.50), radius: 1.5, x: 0, y: 1)
         }
         .frame(width: 48, alignment: .trailing)
     }
@@ -532,15 +534,15 @@ struct ProgressRow: View {
             HStack {
                 Text(title)
                     .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                    .foregroundColor(.white.opacity(0.62))
+                    .foregroundColor(.white.opacity(0.82))
                 Spacer()
                 Text(detail)
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.72))
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.88))
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.11))
+                    Capsule().fill(Color.black.opacity(0.28))
                     Capsule()
                         .fill(tint)
                         .frame(width: max(4, geo.size.width * CGFloat(fraction)))
@@ -556,8 +558,8 @@ struct FooterTag: View {
     let text: String
     var body: some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-            .foregroundColor(.white.opacity(0.52))
+            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            .foregroundColor(.white.opacity(0.78))
     }
 }
 
@@ -585,6 +587,7 @@ final class DesktopWidgetWindow: NSWindow {
         )
         self.isOpaque = false
         self.backgroundColor = .clear
+        self.appearance = NSAppearance(named: .darkAqua)
         self.hasShadow = true
         self.isMovableByWindowBackground = true
         self.ignoresMouseEvents = false
@@ -625,8 +628,8 @@ final class DesktopWidgetWindow: NSWindow {
         if #available(macOS 26.0, *), let glass = self.glassBackingView as? NSGlassEffectView {
             glass.style = clearGlass ? .clear : .regular
             glass.tintColor = clearGlass
-                ? NSColor(white: 0.05, alpha: 0.14)
-                : NSColor(white: 0.06, alpha: 0.24)
+                ? NSColor(red: 0.04, green: 0.05, blue: 0.09, alpha: 0.36)
+                : NSColor(red: 0.04, green: 0.05, blue: 0.09, alpha: 0.56)
         }
     }
 
