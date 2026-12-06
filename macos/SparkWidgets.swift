@@ -8,6 +8,7 @@ import SwiftUI
 struct AppConfigFile: Codable {
     var refresh_seconds: Double?
     var web_ui_url: String?
+    var api_key: String?
     var nodes: [NodeEntry]
 
     struct NodeEntry: Codable {
@@ -15,6 +16,8 @@ struct AppConfigFile: Codable {
         var title: String
         var subtitle: String
         var url: String
+        var fallback_url: String?
+        var api_key: String?
         var accent: String?
     }
 }
@@ -24,6 +27,8 @@ struct SparkNodeConfig {
     let title: String
     let subtitle: String
     let url: URL
+    let fallbackURL: URL?
+    let apiKey: String?
     let accent: Color
 }
 
@@ -87,12 +92,16 @@ enum ConfigStore {
 
         let nodes: [SparkNodeConfig] = parsed.nodes.enumerated().compactMap { idx, entry in
             guard let u = URL(string: entry.url) else { return nil }
+            let fb = entry.fallback_url.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let key = (entry.api_key?.isEmpty == false ? entry.api_key : parsed.api_key)
             let color = entry.accent.flatMap(colorFromHex) ?? palette[idx % palette.count]
             return SparkNodeConfig(
                 id: entry.id,
                 title: entry.title,
                 subtitle: entry.subtitle,
                 url: u,
+                fallbackURL: fb,
+                apiKey: key,
                 accent: color
             )
         }
@@ -169,17 +178,20 @@ final class SparkMonitor: ObservableObject {
     let refreshSeconds: Double
     @Published var stats: SparkStats?
     @Published var online: Bool = false
+    @Published var usingFallback: Bool = false
     @Published var tpsHistory: [Double] = Array(repeating: 0, count: 28)
 
     private var timer: Timer?
     private let session: URLSession
+    private var lastPrimaryProbe: Date = .distantPast
+    private var inFlight: Bool = false
 
     init(config: SparkNodeConfig, refreshSeconds: Double) {
         self.config = config
         self.refreshSeconds = refreshSeconds
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 2.0
-        cfg.timeoutIntervalForResource = 2.5
+        cfg.timeoutIntervalForRequest = 3.5
+        cfg.timeoutIntervalForResource = 4.0
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         self.session = URLSession(configuration: cfg)
     }
@@ -199,31 +211,90 @@ final class SparkMonitor: ObservableObject {
         timer = nil
     }
 
+    private func makeRequest(url: URL, timeout: TimeInterval) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
+        if let key = config.apiKey, !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
     func fetch() {
-        let req = URLRequest(url: config.url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 2.0)
+        guard !inFlight else { return }
+        inFlight = true
+
+        // While on remote fallback (e.g. away from home LAN), re-probe primary LAN every 30s to snap back automatically
+        let shouldTryPrimary = !usingFallback || Date().timeIntervalSince(lastPrimaryProbe) >= 30.0
+        if shouldTryPrimary {
+            lastPrimaryProbe = Date()
+            let req = makeRequest(url: config.url, timeout: config.fallbackURL != nil ? 1.2 : 2.5)
+            session.dataTask(with: req) { [weak self] data, resp, err in
+                guard let self else { return }
+                if let data, err == nil,
+                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let decoded = try? JSONDecoder().decode(SparkStats.self, from: data) {
+                    Task { @MainActor in
+                        self.recordSuccess(decoded, fallback: false)
+                    }
+                    return
+                }
+                if let fb = self.config.fallbackURL {
+                    self.fetchFallback(fb)
+                } else {
+                    Task { @MainActor in self.recordFailure() }
+                }
+            }.resume()
+        } else if let fb = config.fallbackURL {
+            fetchFallback(fb)
+        } else {
+            inFlight = false
+        }
+    }
+
+    nonisolated private func fetchFallback(_ url: URL) {
+        let req = makeRequestSync(url: url, apiKey: config.apiKey, timeout: 3.5)
         session.dataTask(with: req) { [weak self] data, resp, err in
             guard let self else { return }
             if let data, err == nil,
                let http = resp as? HTTPURLResponse, http.statusCode == 200,
                let decoded = try? JSONDecoder().decode(SparkStats.self, from: data) {
                 Task { @MainActor in
-                    self.stats = decoded
-                    self.online = true
-                    self.tpsHistory.append(decoded.inference.gen_tps)
-                    if self.tpsHistory.count > 28 {
-                        self.tpsHistory.removeFirst(self.tpsHistory.count - 28)
-                    }
+                    self.recordSuccess(decoded, fallback: true)
                 }
             } else {
                 Task { @MainActor in
-                    self.online = false
-                    self.tpsHistory.append(0)
-                    if self.tpsHistory.count > 28 {
-                        self.tpsHistory.removeFirst(self.tpsHistory.count - 28)
-                    }
+                    self.recordFailure()
                 }
             }
         }.resume()
+    }
+
+    nonisolated private func makeRequestSync(url: URL, apiKey: String?, timeout: TimeInterval) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
+        if let key = apiKey, !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    private func recordSuccess(_ decoded: SparkStats, fallback: Bool) {
+        self.inFlight = false
+        self.stats = decoded
+        self.online = true
+        self.usingFallback = fallback
+        self.tpsHistory.append(decoded.inference.gen_tps)
+        if self.tpsHistory.count > 28 {
+            self.tpsHistory.removeFirst(self.tpsHistory.count - 28)
+        }
+    }
+
+    private func recordFailure() {
+        self.inFlight = false
+        self.online = false
+        self.tpsHistory.append(0)
+        if self.tpsHistory.count > 28 {
+            self.tpsHistory.removeFirst(self.tpsHistory.count - 28)
+        }
     }
 }
 
@@ -368,7 +439,7 @@ struct SparkCardView: View {
                         Text(monitor.config.title)
                             .font(.system(size: 13, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
-                        Text(monitor.config.subtitle)
+                        Text(monitor.usingFallback ? "\(monitor.config.subtitle) · WAN" : monitor.config.subtitle)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundColor(.white.opacity(0.74))
                     }

@@ -1,12 +1,14 @@
 {
   "refresh_seconds": 2.5,
   "web_ui_url": "http://spark-1.local:8080/",
+  "api_key": "",
   "nodes": [
     {
       "id": "spark1",
       "title": "SPARK-1",
       "subtitle": "spark-1.local",
       "url": "http://spark-1.local:8087/stats",
+      "fallback_url": "https://your-gateway.example.com/stats/spark1",
       "accent": "#3DD6FA"
     },
     {
@@ -14,6 +16,7 @@
       "title": "SPARK-2",
       "subtitle": "spark-2.local",
       "url": "http://spark-2.local:8087/stats",
+      "fallback_url": "https://your-gateway.example.com/stats/spark2",
       "accent": "#AD7AFF"
     }
   ]

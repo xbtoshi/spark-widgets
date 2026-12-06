@@ -53,12 +53,14 @@ Edit `~/.config/spark-widgets/config.json`:
 {
   "refresh_seconds": 2.5,
   "web_ui_url": "http://spark-1.local:8080/",
+  "api_key": "optional-bearer-token-for-remote-https",
   "nodes": [
     {
       "id": "spark1",
       "title": "SPARK-1",
       "subtitle": "spark-1.local",
       "url": "http://spark-1.local:8087/stats",
+      "fallback_url": "https://your-gateway.example.com/stats/spark1",
       "accent": "#3DD6FA"
     },
     {
@@ -66,11 +68,16 @@ Edit `~/.config/spark-widgets/config.json`:
       "title": "SPARK-2",
       "subtitle": "spark-2.local",
       "url": "http://spark-2.local:8087/stats",
+      "fallback_url": "https://your-gateway.example.com/stats/spark2",
       "accent": "#AD7AFF"
     }
   ]
 }
 ```
+
+#### Automatic LAN ↔ Remote Failover
+- If `fallback_url` is set, the widget uses your fast local LAN `url` at home and automatically fails over to `fallback_url` (with `Authorization: Bearer <api_key>`) when you're away on coffee-shop Wi-Fi — displaying a subtle `· WAN` badge and re-probing LAN every 30s to snap back automatically when you return home.
+- Or point `url` directly at Tailscale / WireGuard IPs for zero-config remote access.
 
 ### 3. Compile & launch the native macOS app
 
