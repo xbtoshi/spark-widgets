@@ -15,6 +15,7 @@ struct AppConfigFile: Codable {
         var id: String
         var title: String
         var subtitle: String
+        var arch_subtitle: String?
         var url: String
         var fallback_url: String?
         var api_key: String?
@@ -26,6 +27,7 @@ struct SparkNodeConfig {
     let id: String
     let title: String
     let subtitle: String
+    let archSubtitleOverride: String?
     let url: URL
     let fallbackURL: URL?
     let apiKey: String?
@@ -99,6 +101,7 @@ enum ConfigStore {
                 id: entry.id,
                 title: entry.title,
                 subtitle: entry.subtitle,
+                archSubtitleOverride: entry.arch_subtitle,
                 url: u,
                 fallbackURL: fb,
                 apiKey: key,
@@ -155,6 +158,7 @@ struct SparkStats: Decodable {
     struct InferenceStats: Decodable {
         let serving: Bool
         let engine: String
+        let quant: String?
         let port: Int?
         let model: String
         let max_ctx: Int?
@@ -167,6 +171,27 @@ struct SparkStats: Decodable {
         let spec_accept_len: Double?
         let total_gen_tokens: Int
         let total_prompt_tokens: Int
+    }
+}
+
+// MARK: - Shared Display Preferences
+
+@MainActor
+final class WidgetPreferences: ObservableObject {
+    private static let showArchKey = "SparkWidgetsShowArchitecture"
+
+    @Published var showArchitecture: Bool {
+        didSet {
+            UserDefaults.standard.set(showArchitecture, forKey: Self.showArchKey)
+        }
+    }
+
+    init() {
+        self.showArchitecture = UserDefaults.standard.bool(forKey: Self.showArchKey)
+    }
+
+    func toggleArchitecture() {
+        showArchitecture.toggle()
     }
 }
 
@@ -312,6 +337,69 @@ private func shortModelName(_ raw: String) -> String {
     return raw
 }
 
+private func formatCompactContext(_ maxCtx: Int?) -> String? {
+    guard let maxCtx, maxCtx > 0 else { return nil }
+    if maxCtx >= 1_048_576 && maxCtx % 1_048_576 == 0 {
+        return "\(maxCtx / 1_048_576)M"
+    }
+    if maxCtx >= 1_000_000 {
+        let m = Double(maxCtx) / 1_000_000.0
+        return m.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0fM", m) : String(format: "%.1fM", m)
+    }
+    if maxCtx >= 1024 && maxCtx % 1024 == 0 {
+        return "\(maxCtx / 1024)K"
+    }
+    if maxCtx >= 1000 {
+        return "\(maxCtx / 1000)K"
+    }
+    return "\(maxCtx)"
+}
+
+private func detectQuantLabel(explicit: String?, engine: String, model: String) -> String? {
+    if let explicit, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let m = model.lowercased()
+    if m.contains("nvfp4") { return "NVFP4" }
+    if m.contains("mxfp8") { return "MXFP8" }
+    if m.contains("mxfp4") { return "MXFP4" }
+    if m.contains("fp8") { return "FP8" }
+    if m.contains("fp4") { return "FP4" }
+    if m.contains("exl3") { return "EXL3" }
+    if m.contains("bf16") { return "BF16" }
+    if m.contains("awq") { return "AWQ" }
+    if m.contains("gptq") { return "GPTQ" }
+    if m.contains("gguf") { return "GGUF" }
+    if engine.lowercased() == "tensorfold" { return "FP8" }
+    return nil
+}
+
+private func architectureSubtitle(override: String?, stats: SparkStats?, online: Bool) -> String {
+    if let override, !override.isEmpty { return override }
+    guard online, let inf = stats?.inference else { return "Offline" }
+    if !inf.serving || inf.engine.lowercased() == "idle" { return "Idle" }
+
+    let engineRaw = inf.engine.lowercased()
+    let engineLabel: String
+    switch engineRaw {
+    case "tensorfold": engineLabel = "TensorFold"
+    case "hibana": engineLabel = "Hibana"
+    case "vllm": engineLabel = "vLLM"
+    case "sglang": engineLabel = "SGLang"
+    case "llamacpp", "llama.cpp", "llama-server": engineLabel = "llama.cpp"
+    case "tp2-worker": engineLabel = "EXL3 TP=2"
+    case "server": engineLabel = "OpenAI API"
+    default: engineLabel = inf.engine
+    }
+
+    let quant = detectQuantLabel(explicit: inf.quant, engine: engineRaw, model: inf.model)
+    let head = quant.map { "\(engineLabel) \($0)" } ?? engineLabel
+    if let ctx = formatCompactContext(inf.max_ctx) {
+        return "\(head) · \(ctx)"
+    }
+    return head
+}
+
 private func formatCompactTokens(_ n: Int) -> String {
     if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
     if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000.0) }
@@ -406,6 +494,7 @@ struct SparklineView: View {
 
 struct SparkCardView: View {
     @ObservedObject var monitor: SparkMonitor
+    @ObservedObject var prefs: WidgetPreferences
 
     private var isActive: Bool {
         guard monitor.online, let inf = monitor.stats?.inference else { return false }
@@ -417,6 +506,17 @@ struct SparkCardView: View {
         if isActive { return monitor.config.accent }
         if monitor.stats?.inference.serving == true { return Color(red: 0.28, green: 0.90, blue: 0.54) }
         return Color(red: 1.0, green: 0.76, blue: 0.26)
+    }
+
+    private var displaySubtitle: String {
+        if prefs.showArchitecture {
+            return architectureSubtitle(
+                override: monitor.config.archSubtitleOverride,
+                stats: monitor.stats,
+                online: monitor.online
+            )
+        }
+        return monitor.usingFallback ? "\(monitor.config.subtitle) · WAN" : monitor.config.subtitle
     }
 
     var body: some View {
@@ -439,10 +539,14 @@ struct SparkCardView: View {
                         Text(monitor.config.title)
                             .font(.system(size: 13, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
-                        Text(monitor.usingFallback ? "\(monitor.config.subtitle) · WAN" : monitor.config.subtitle)
+                        Text(displaySubtitle)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.74))
+                            .foregroundColor(prefs.showArchitecture ? monitor.config.accent.opacity(0.92) : .white.opacity(0.74))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                            .animation(.easeInOut(duration: 0.16), value: prefs.showArchitecture)
                     }
+                    .help("Click widget to toggle host / engine identity")
 
                     Spacer()
 
@@ -544,7 +648,7 @@ struct SparkCardView: View {
                             Text("Unreachable")
                                 .font(.system(size: 13, weight: .semibold, design: .rounded))
                                 .foregroundColor(.white.opacity(0.75))
-                            Text(monitor.config.url.host ?? "")
+                            Text(prefs.showArchitecture ? "Engine offline" : (monitor.config.url.host ?? ""))
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundColor(.white.opacity(0.4))
                         }
@@ -646,9 +750,11 @@ final class DraggableHostingView<Content: View>: NSHostingView<Content> {
 final class DesktopWidgetWindow: NSWindow {
     private let posKey: String
     private var glassBackingView: NSView?
+    var onSingleClick: (() -> Void)?
 
-    init(id: String, rootView: AnyView, defaultOrigin: NSPoint) {
+    init(id: String, rootView: AnyView, defaultOrigin: NSPoint, onSingleClick: (() -> Void)? = nil) {
         self.posKey = "SparkWidgetPos_\(id)"
+        self.onSingleClick = onSingleClick
         let rect = NSRect(origin: defaultOrigin, size: NSSize(width: 316, height: 214))
         super.init(
             contentRect: rect,
@@ -720,7 +826,16 @@ final class DesktopWidgetWindow: NSWindow {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown {
+            let startMouse = NSEvent.mouseLocation
+            let startOrigin = self.frame.origin
             self.performDrag(with: event)
+            let endMouse = NSEvent.mouseLocation
+            let endOrigin = self.frame.origin
+            let movedWin = hypot(endOrigin.x - startOrigin.x, endOrigin.y - startOrigin.y)
+            let movedMouse = hypot(endMouse.x - startMouse.x, endMouse.y - startMouse.y)
+            if movedWin < 1.5 && movedMouse < 4.0 {
+                onSingleClick?()
+            }
             return
         }
         super.sendEvent(event)
@@ -736,9 +851,11 @@ final class DesktopWidgetWindow: NSWindow {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windows: [DesktopWidgetWindow] = []
     private var monitors: [SparkMonitor] = []
+    private let prefs = WidgetPreferences()
     private var statusItem: NSStatusItem?
     private var pinMenuItem: NSMenuItem?
     private var clearGlassMenuItem: NSMenuItem?
+    private var showArchMenuItem: NSMenuItem?
     private var webUIURL: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -760,8 +877,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (idx, cfg) in nodes.enumerated() {
             let mon = SparkMonitor(config: cfg, refreshSeconds: refresh)
             monitors.append(mon)
-            let view = AnyView(SparkCardView(monitor: mon))
-            let win = DesktopWidgetWindow(id: cfg.id, rootView: view, defaultOrigin: origins[idx])
+            let view = AnyView(SparkCardView(monitor: mon, prefs: prefs))
+            let win = DesktopWidgetWindow(
+                id: cfg.id,
+                rootView: view,
+                defaultOrigin: origins[idx],
+                onSingleClick: { [weak self] in
+                    self?.toggleShowArchitecture()
+                }
+            )
             win.orderFrontRegardless()
             windows.append(win)
             mon.start()
@@ -799,6 +923,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pin.state = UserDefaults.standard.bool(forKey: "SparkWidgetsPinnedAbove") ? .on : .off
         menu.addItem(pin)
         self.pinMenuItem = pin
+
+        let showArch = NSMenuItem(title: "Show Engine / Architecture (Screenshot Mode)", action: #selector(toggleShowArchitecture), keyEquivalent: "e")
+        showArch.target = self
+        showArch.state = prefs.showArchitecture ? .on : .off
+        menu.addItem(showArch)
+        self.showArchMenuItem = showArch
 
         if #available(macOS 26.0, *) {
             let clearItem = NSMenuItem(title: "Clear Liquid Glass", action: #selector(toggleClearGlass), keyEquivalent: "g")
@@ -843,6 +973,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             win.applyPinMode(pinnedAbove: next)
             win.orderFrontRegardless()
         }
+    }
+
+    @objc private func toggleShowArchitecture() {
+        prefs.toggleArchitecture()
+        showArchMenuItem?.state = prefs.showArchitecture ? .on : .off
     }
 
     @objc private func toggleClearGlass() {
