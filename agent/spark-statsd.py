@@ -147,17 +147,69 @@ def _read_inference(now):
 
         try:
             prom = _http_get(f"http://127.0.0.1:{port}/metrics", timeout=0.6)
-            r_val, m_prom = _parse_prom_metric(prom, "vllm:num_requests_running")
-            w_val, _ = _parse_prom_metric(prom, "vllm:num_requests_waiting")
-            kv_val, _ = _parse_prom_metric(prom, "vllm:kv_cache_usage_perc")
-            if kv_val is None:
-                kv_val, _ = _parse_prom_metric(prom, "vllm:gpu_cache_usage_perc")
-            gen_tot, _ = _parse_prom_metric(prom, "vllm:generation_tokens_total")
-            prm_tot, _ = _parse_prom_metric(prom, "vllm:prompt_tokens_total")
-            ph_hits, _ = _parse_prom_metric(prom, "vllm:prefix_cache_hits_total")
-            ph_q, _ = _parse_prom_metric(prom, "vllm:prefix_cache_queries_total")
-            sp_acc, _ = _parse_prom_metric(prom, "vllm:spec_decode_num_accepted_tokens_total")
-            sp_drf, _ = _parse_prom_metric(prom, "vllm:spec_decode_num_drafts_total")
+            if "hibana_" in prom:
+                engine = "hibana"
+                r_val, m_prom = _parse_prom_metric(prom, "hibana_running")
+                w_val, _ = _parse_prom_metric(prom, "hibana_queued")
+                gen_tot, _ = _parse_prom_metric(prom, "hibana_decode_tokens")
+                prm_tot, _ = _parse_prom_metric(prom, "hibana_prefill_tokens")
+                kv_val = None
+                ph_hits = None
+                ph_q = None
+                sp_acc = None
+                sp_drf = None
+                try:
+                    info = json.loads(_http_get(f"http://127.0.0.1:{port}/get_server_info", timeout=0.6))
+                    sp = info.get("spec_stats") or {}
+                    tpr = sp.get("tokens_per_round")
+                    if tpr and tpr > 0:
+                        spec_accept_len = round(float(tpr), 2)
+                    sched = info.get("scheduler") or {}
+                    cache = sched.get("cache") or {}
+                    ch = cache.get("hits") or 0
+                    cm = cache.get("misses") or 0
+                    if ch + cm > 0:
+                        prefix_hit_pct = round(100.0 * ch / (ch + cm), 1)
+                    kv_pages = info.get("kv_pages") or 0
+                    cached_toks = cache.get("cached_tokens") or 0
+                    if kv_pages > 0:
+                        kv_val = min(cached_toks / kv_pages, 1.0)
+                except Exception:
+                    pass
+            elif "tensorfold:" in prom:
+                engine = "tensorfold"
+                r_val, m_prom = _parse_prom_metric(prom, "tensorfold:num_requests_running")
+                if r_val is None:
+                    r_val, m_prom = _parse_prom_metric(prom, "tensorfold:requests_running")
+                w_val, _ = _parse_prom_metric(prom, "tensorfold:num_requests_waiting")
+                if w_val is None:
+                    w_val, _ = _parse_prom_metric(prom, "tensorfold:requests_waiting")
+                kv_val, _ = _parse_prom_metric(prom, "tensorfold:kv_cache_usage_perc")
+                if kv_val is None:
+                    kv_val, _ = _parse_prom_metric(prom, "tensorfold:kv_cache_usage_ratio")
+                gen_fin, _ = _parse_prom_metric(prom, "tensorfold:generation_tokens_total")
+                gen_run, _ = _parse_prom_metric(prom, "tensorfold:generation_tokens_running")
+                gen_tot = (gen_fin or 0.0) + (gen_run or 0.0) if (gen_fin is not None or gen_run is not None) else None
+                prm_tot, _ = _parse_prom_metric(prom, "tensorfold:prompt_tokens_total")
+                ph_hits, _ = _parse_prom_metric(prom, "tensorfold:prefix_cache_hits_total")
+                ph_q, _ = _parse_prom_metric(prom, "tensorfold:prefix_cache_queries_total")
+                rounds_tot, _ = _parse_prom_metric(prom, "tensorfold:decode_rounds_total")
+                if gen_fin and rounds_tot and rounds_tot > 0:
+                    spec_accept_len = round(gen_fin / rounds_tot, 2)
+                sp_acc = None
+                sp_drf = None
+            else:
+                r_val, m_prom = _parse_prom_metric(prom, "vllm:num_requests_running")
+                w_val, _ = _parse_prom_metric(prom, "vllm:num_requests_waiting")
+                kv_val, _ = _parse_prom_metric(prom, "vllm:kv_cache_usage_perc")
+                if kv_val is None:
+                    kv_val, _ = _parse_prom_metric(prom, "vllm:gpu_cache_usage_perc")
+                gen_tot, _ = _parse_prom_metric(prom, "vllm:generation_tokens_total")
+                prm_tot, _ = _parse_prom_metric(prom, "vllm:prompt_tokens_total")
+                ph_hits, _ = _parse_prom_metric(prom, "vllm:prefix_cache_hits_total")
+                ph_q, _ = _parse_prom_metric(prom, "vllm:prefix_cache_queries_total")
+                sp_acc, _ = _parse_prom_metric(prom, "vllm:spec_decode_num_accepted_tokens_total")
+                sp_drf, _ = _parse_prom_metric(prom, "vllm:spec_decode_num_drafts_total")
 
             if m_prom and not model_id:
                 model_id = m_prom
@@ -166,7 +218,7 @@ def _read_inference(now):
             if w_val is not None:
                 waiting = int(w_val)
             if kv_val is not None:
-                kv_pct = round(kv_val * 100.0, 1)
+                kv_pct = round(min(kv_val * 100.0, 100.0), 1)
             if ph_hits is not None and ph_q and ph_q > 0:
                 prefix_hit_pct = round(ph_hits / ph_q * 100.0, 1)
             if sp_acc is not None and sp_drf and sp_drf > 0:
